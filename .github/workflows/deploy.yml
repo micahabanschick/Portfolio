@@ -1,8 +1,17 @@
 name: Deploy portfolio
 
-# Builds the static export and deploys it to the Caddy server on every push
-# to the live branch. Secrets (DEPLOY_SSH_KEY/HOST/USER/PATH) are configured
-# in the repo settings; nothing sensitive lives in this file.
+# Push to master → build the static export → rsync it to the Banschick Toolset server
+# (OVH), where Caddy serves it as portfolio.banschick.com behind the Cloudflare Tunnel.
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   DEPLOY_HOST              server hostname (the OVH VPS)
+#   DEPLOY_USER              SSH user on the server: "deploy" (no sudo)
+#   DEPLOY_SSH_KEY           private key whose public half is in deploy's authorized_keys as
+#                            restrict,command="/usr/bin/rrsync /opt/banschick-toolset/sites/portfolio"
+#                            → it can only rsync inside the site folder; the remote path "./" is
+#                            that folder. Plain ssh commands with this key are refused.
+#   DEPLOY_HOST_FINGERPRINT  SHA256 fingerprint of the server's ECDSA host key, pinned below
+#                            (ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub on the server)
 
 on:
   push:
@@ -35,20 +44,36 @@ jobs:
       - name: Build static export
         run: npm run build
 
+      - name: Pin server host key
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keyscan -t ecdsa "$DEPLOY_HOST" 2>/dev/null > /tmp/scanned
+          got=$(ssh-keygen -lf /tmp/scanned | awk '{print $2}')
+          if [ -z "$got" ] || [ "$got" != "$DEPLOY_HOST_FINGERPRINT" ]; then
+            echo "::error::Host key fingerprint mismatch for the deploy host (got '${got:-none}')"
+            exit 1
+          fi
+          cat /tmp/scanned > ~/.ssh/known_hosts
+
       - name: Deploy to server (rsync over SSH)
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_deploy
+          set -euo pipefail
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
-          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
           # In-place sync (no rm -rf): keeps the Caddy bind-mount inode intact.
-          rsync -az --delete \
-            -e "ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes" \
-            out/ "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH"
+          # "./" is the site folder: rrsync on the server roots every path there.
+          rsync -rlptz --delete \
+            -e "ssh -i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            out/ "$DEPLOY_USER@$DEPLOY_HOST:./"
+          rm -f ~/.ssh/id_deploy
 
       - name: Verify live site
         run: |
